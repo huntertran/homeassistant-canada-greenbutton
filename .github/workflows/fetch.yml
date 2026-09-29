@@ -10,6 +10,17 @@ env:
   ALECTRA_LOOKBACK_DAYS: "14"
 
 jobs:
+  # GitHub disables scheduled workflows after 60 days without repo activity.
+  # Re-enabling via the API resets that timer.
+  keepalive:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/fetch.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   alectra:
     runs-on: ubuntu-latest
     timeout-minutes: 10
