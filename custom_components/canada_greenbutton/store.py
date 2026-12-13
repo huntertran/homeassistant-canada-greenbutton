@@ -9,8 +9,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import SOURCE_ALECTRA, SOURCE_ENBRIDGE, SOURCE_GENERIC, STORAGE_KEY, STORAGE_VERSION
+from .parser.alectra import build_aggregates
 
 _LOGGER = logging.getLogger(__name__)
+
+_META_KEY = "_meta"
 
 
 class GreenButtonStore:
@@ -23,6 +26,9 @@ class GreenButtonStore:
             SOURCE_ENBRIDGE: {},
             SOURCE_GENERIC: {},
         }
+        # Version of the statistics layout last pushed from this store. Kept
+        # outside `data` because platforms iterate `data` as {source: accounts}.
+        self.stats_version: int = 0
 
     async def async_load(self) -> None:
         loaded = await self._store.async_load()
@@ -30,9 +36,12 @@ class GreenButtonStore:
             for src in (SOURCE_ALECTRA, SOURCE_ENBRIDGE, SOURCE_GENERIC):
                 if isinstance(loaded.get(src), dict):
                     self.data[src] = loaded[src]
+            meta = loaded.get(_META_KEY)
+            if isinstance(meta, dict):
+                self.stats_version = int(meta.get("stats_version") or 0)
 
     async def async_save(self) -> None:
-        await self._store.async_save(self.data)
+        await self._store.async_save({**self.data, _META_KEY: {"stats_version": self.stats_version}})
 
     def put(self, source: str, account_id: str, dataset: Any) -> None:
         """Insert/replace a dataset; merge if existing entries can be augmented."""
@@ -71,10 +80,26 @@ def _merge(old: dict, new: dict, source: str) -> dict:
 
     if source == "alectra":
         merged["billing_periods"] = _merge_list(old.get("billing_periods"), new.get("billing_periods"), key="start")
-        merged["monthly_tou"] = _merge_list(old.get("monthly_tou"), new.get("monthly_tou"), key="label")
-        merged["daily_summaries"] = _merge_list(old.get("daily_summaries"), new.get("daily_summaries"), key="date_key")
         merged["hourly_readings"] = _merge_pairs(old.get("hourly_readings"), new.get("hourly_readings"))
-        merged["heatmap"] = new.get("heatmap") or old.get("heatmap")
+        # Aggregates are derived data. Merging them by key would let a short
+        # upload window (e.g. 14 days crossing a month boundary) replace a
+        # complete month or day with a partial one, so rebuild them from the
+        # merged hourly readings instead. Months/days with no hourly data on
+        # record keep whatever value they had.
+        monthly, daily, heatmap = build_aggregates(merged["hourly_readings"])
+        merged["monthly_tou"] = _merge_list(
+            _merge_list(old.get("monthly_tou"), new.get("monthly_tou"), key="label"),
+            [asdict(m) for m in monthly],
+            key="label",
+        )
+        merged["daily_summaries"] = _merge_list(
+            _merge_list(old.get("daily_summaries"), new.get("daily_summaries"), key="date_key"),
+            [asdict(d) for d in daily],
+            key="date_key",
+        )
+        merged["heatmap"] = (
+            asdict(heatmap) if merged["hourly_readings"] else (new.get("heatmap") or old.get("heatmap"))
+        )
     elif source == "enbridge":
         merged["readings"] = _merge_list(old.get("readings"), new.get("readings"), key="start")
         merged["billing_periods"] = _merge_list(old.get("billing_periods"), new.get("billing_periods"), key="start")

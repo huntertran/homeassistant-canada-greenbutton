@@ -82,6 +82,80 @@ class AlectraData:
         return asdict(self)
 
 
+def dedupe_hourly(readings) -> list[tuple[int, float, int]]:
+    """Return (ts, kwh, tou) tuples sorted by ts, one per ts (last one wins).
+
+    Accepts tuples from the parser or [ts, kwh, tou] lists from the JSON store.
+    """
+    by_ts: dict[int, tuple[int, float, int]] = {}
+    for r in readings or []:
+        if isinstance(r, (list, tuple)) and len(r) >= 3:
+            ts = int(r[0])
+            by_ts[ts] = (ts, float(r[1]), int(r[2]))
+    return [by_ts[ts] for ts in sorted(by_ts)]
+
+
+def _add_tou(target, tou: int, kwh: float) -> None:
+    if tou == TOU_ON:
+        target.on_peak_kwh += kwh
+    elif tou == TOU_MID:
+        target.mid_peak_kwh += kwh
+    elif tou == TOU_OFF:
+        target.off_peak_kwh += kwh
+
+
+def build_aggregates(
+    hourly_readings,
+) -> tuple[list[MonthlyTouSummary], list[DailySummary], HeatmapGrid]:
+    """Derive monthly TOU totals, daily summaries and the heatmap from hourly readings.
+
+    Used both when parsing a file and after merging into the store, so the
+    aggregates always reflect every hour on record, not just the latest file.
+    """
+    monthly: dict[str, MonthlyTouSummary] = {}
+    daily: dict[str, DailySummary] = {}
+    heat_sum = [[0.0] * 24 for _ in range(7)]
+    heat_cnt = [[0] * 24 for _ in range(7)]
+
+    for start_ts, kwh, tou in dedupe_hourly(hourly_readings):
+        dt = datetime.fromtimestamp(start_ts, tz=timezone.utc).astimezone()
+
+        mkey = f"{dt.year:04d}-{dt.month:02d}"
+        m = monthly.get(mkey)
+        if m is None:
+            m = MonthlyTouSummary(
+                label=mkey, year=dt.year, month=dt.month,
+                off_peak_kwh=0.0, mid_peak_kwh=0.0, on_peak_kwh=0.0, total_kwh=0.0,
+            )
+            monthly[mkey] = m
+        _add_tou(m, tou, kwh)
+        m.total_kwh += kwh
+
+        dkey = dt.strftime("%Y-%m-%d")
+        d = daily.get(dkey)
+        if d is None:
+            d = DailySummary(date_key=dkey, kwh=0.0,
+                             on_peak_kwh=0.0, mid_peak_kwh=0.0, off_peak_kwh=0.0)
+            daily[dkey] = d
+        _add_tou(d, tou, kwh)
+        d.kwh += kwh
+
+        # Heatmap (Python weekday: Mon=0..Sun=6)
+        heat_sum[dt.weekday()][dt.hour] += kwh
+        heat_cnt[dt.weekday()][dt.hour] += 1
+
+    cells = [
+        [heat_sum[d][h] / heat_cnt[d][h] if heat_cnt[d][h] else 0.0
+         for h in range(24)] for d in range(7)
+    ]
+    mx = max((c for row in cells for c in row), default=0.0)
+    return (
+        sorted(monthly.values(), key=lambda x: (x.year, x.month)),
+        sorted(daily.values(), key=lambda x: x.date_key),
+        HeatmapGrid(cells=cells, max=mx),
+    )
+
+
 class AlectraParser:
     def parse(self, path: str) -> AlectraData:
         tree = ET.parse(path)
@@ -120,11 +194,7 @@ class AlectraParser:
                 break
         to_kwh = (10 ** multiplier) / 1000.0
 
-        monthly: dict[str, MonthlyTouSummary] = {}
-        daily: dict[str, DailySummary] = {}
-        heat_sum = [[0.0] * 24 for _ in range(7)]
-        heat_cnt = [[0] * 24 for _ in range(7)]
-
+        raw: list[tuple[int, float, int]] = []
         for reading in iter_local(root, "IntervalReading"):
             tp = by_local_name(reading, "timePeriod")
             duration = child_int(tp, "duration") if tp is not None else None
@@ -144,54 +214,10 @@ class AlectraParser:
             if start_ts is None or value is None or tou is None:
                 continue
 
-            kwh = value * to_kwh
-            dt = datetime.fromtimestamp(start_ts, tz=timezone.utc).astimezone()
-            data.hourly_readings.append((start_ts, kwh, tou))
+            raw.append((start_ts, value * to_kwh, tou))
 
-            # Monthly
-            mkey = f"{dt.year:04d}-{dt.month:02d}"
-            m = monthly.get(mkey)
-            if m is None:
-                m = MonthlyTouSummary(
-                    label=mkey, year=dt.year, month=dt.month,
-                    off_peak_kwh=0.0, mid_peak_kwh=0.0, on_peak_kwh=0.0, total_kwh=0.0,
-                )
-                monthly[mkey] = m
-            self._add_tou(m, tou, kwh)
-            m.total_kwh += kwh
-
-            # Daily
-            dkey = dt.strftime("%Y-%m-%d")
-            d = daily.get(dkey)
-            if d is None:
-                d = DailySummary(date_key=dkey, kwh=0.0,
-                                 on_peak_kwh=0.0, mid_peak_kwh=0.0, off_peak_kwh=0.0)
-                daily[dkey] = d
-            self._add_tou(d, tou, kwh)
-            d.kwh += kwh
-
-            # Heatmap (Python weekday: Mon=0..Sun=6)
-            heat_sum[dt.weekday()][dt.hour] += kwh
-            heat_cnt[dt.weekday()][dt.hour] += 1
-
-        # finalize
-        data.monthly_tou = sorted(monthly.values(), key=lambda x: (x.year, x.month))
-        data.daily_summaries = sorted(daily.values(), key=lambda x: x.date_key)
-        cells = [
-            [heat_sum[d][h] / heat_cnt[d][h] if heat_cnt[d][h] else 0.0
-             for h in range(24)] for d in range(7)
-        ]
-        mx = max((c for row in cells for c in row), default=0.0)
-        data.heatmap = HeatmapGrid(cells=cells, max=mx)
-
-    @staticmethod
-    def _add_tou(target, tou: int, kwh: float) -> None:
-        if tou == TOU_ON:
-            target.on_peak_kwh += kwh
-        elif tou == TOU_MID:
-            target.mid_peak_kwh += kwh
-        elif tou == TOU_OFF:
-            target.off_peak_kwh += kwh
+        data.hourly_readings = dedupe_hourly(raw)
+        data.monthly_tou, data.daily_summaries, data.heatmap = build_aggregates(data.hourly_readings)
 
     # --- billing -------------------------------------------------------------
     def _extract_billing(self, root: ET.Element, data: AlectraData) -> None:

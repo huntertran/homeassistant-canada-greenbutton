@@ -28,7 +28,6 @@ import os
 import random
 import sys
 import time
-import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -36,6 +35,7 @@ from playwright.async_api import async_playwright, Page, TimeoutError as PWTimeo
 
 import enbridge_drive_upload
 import enbridge_parser
+import fetch_support
 import ha_upload
 from env_local import load_env_local
 
@@ -97,7 +97,7 @@ async def _fill_date_field(page: Page, field_id: str, date_str: str) -> None:
     await _human_pause()
 
 
-async def run() -> int:
+async def run() -> None:
     email = os.environ["ENBRIDGE_EMAIL"]
     password = os.environ["ENBRIDGE_PASSWORD"]
     service_address = os.environ["ENBRIDGE_SERVICE_ADDRESS"]
@@ -245,16 +245,18 @@ async def run() -> int:
 
             raw_bytes = Path(tmp_path).read_bytes()
             suggested_name = download.suggested_filename
-            print(f"Downloaded: {suggested_name} ({len(raw_bytes)} bytes)")
+            print(
+                f"Downloaded: {suggested_name} ({len(raw_bytes)} bytes); "
+                f"latest reading: {fetch_support.latest_reading(raw_bytes)}"
+            )
 
             local_copy = os.environ.get("SAVE_LOCAL")
             if local_copy:
                 Path(local_copy).write_bytes(raw_bytes)
                 print(f"Saved locally: {local_copy}")
 
-            result = ha_upload.post_xml(raw_bytes, source="enbridge")
-            print(f"Uploaded {len(raw_bytes)} bytes -> {result.get('path')}")
-
+            # Drive sync runs before the HA upload so an unreachable HA
+            # instance does not discard a good scrape.
             if os.environ.get("GDRIVE_REFRESH_TOKEN"):
                 try:
                     from datetime import timezone as _tz
@@ -271,20 +273,19 @@ async def run() -> int:
                 except Exception as drive_err:  # noqa: BLE001
                     print(f"Drive upload failed (non-fatal): {drive_err}", file=sys.stderr)
 
-            return 0
+            result = ha_upload.post_xml(raw_bytes, source="enbridge")
+            print(f"Uploaded {len(raw_bytes)} bytes -> {result.get('path')}")
 
-        except (PWTimeout, Exception) as err:  # noqa: BLE001
-            traceback.print_exc()
+        except Exception:
             try:
                 await _save_diag(page, "failure")
             except Exception:
                 pass
-            print(f"FAILED: {err}", file=sys.stderr)
-            return 1
+            raise
         finally:
             await ctx.close()
             await browser.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(run()))
+    raise SystemExit(fetch_support.run_main("enbridge", run, DIAG_DIR))

@@ -1,7 +1,8 @@
 """Tiny .env loader — zero deps. Local-debug only.
 
 Reads `fetch_data/.env.local` (gitignored) and populates `os.environ` for any
-key not already set. Real env (GitHub Actions secrets) always wins.
+key not already set. Real env (systemd `EnvironmentFile` in the container,
+or GitHub Actions secrets) always wins.
 
 Format: `KEY=value` per line. `#` comments and blank lines OK. Quotes around
 the value are stripped. No interpolation, no multi-line values.

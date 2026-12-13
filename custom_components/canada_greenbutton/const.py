@@ -60,6 +60,9 @@ SERVICE_CLEAR_DATA = "clear_data"
 
 # Statistic id prefixes
 STAT_PREFIX = "canada_greenbutton"
+# Bump when pushed statistics change shape; setup re-pushes all history once.
+# 2: cumulative sums span all stored history instead of restarting per upload.
+STATS_VERSION = 2
 
 WATCH_INTERVAL_S = 60
 IMPORT_DIR = "canada_greenbutton"

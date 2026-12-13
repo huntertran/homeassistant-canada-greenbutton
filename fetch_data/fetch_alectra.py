@@ -14,7 +14,7 @@ Env vars (required):
     ALECTRA_ACCOUNT_NAME
     ALECTRA_ACCOUNT_NUMBER
     ALECTRA_PHONE          (raw 10 digits or already-formatted)
-    ALECTRA_METER_ID       (the row identifier, e.g. 11025818)
+    ALECTRA_METER_ID       (the row identifier)
     HA_BASE_URL, HA_TOKEN
 
 Optional:
@@ -26,13 +26,11 @@ Optional:
 from __future__ import annotations
 
 import asyncio
-import asyncio
 import os
 import random
 import re
 import sys
 import time
-import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -40,6 +38,7 @@ from playwright.async_api import async_playwright, Page, TimeoutError as PWTimeo
 
 import alectra_parser
 import drive_upload
+import fetch_support
 import ha_upload
 from env_local import load_env_local
 
@@ -91,7 +90,7 @@ async def _save_diag(page: Page, label: str) -> None:
         pass
 
 
-async def run() -> int:
+async def run() -> None:
     account_name = os.environ["ALECTRA_ACCOUNT_NAME"]
     account_number = os.environ["ALECTRA_ACCOUNT_NUMBER"]
     phone = _format_phone(os.environ["ALECTRA_PHONE"])
@@ -167,6 +166,7 @@ async def run() -> int:
             if not tmp_path:
                 raise RuntimeError("Playwright returned empty download path")
             xml_bytes = Path(tmp_path).read_bytes()
+            print(f"Downloaded {len(xml_bytes)} bytes; latest reading: {fetch_support.latest_reading(xml_bytes)}")
 
             local_copy = os.environ.get("SAVE_LOCAL")
             if local_copy:
@@ -190,27 +190,19 @@ async def run() -> int:
                 except Exception as drive_err:  # noqa: BLE001
                     print(f"Drive upload failed (non-fatal): {drive_err}", file=sys.stderr)
 
-            try:
-                result = ha_upload.post_xml(xml_bytes, source="alectra")
-                print(f"Uploaded {len(xml_bytes)} bytes → {result.get('path')}")
-            except Exception as ha_err:  # noqa: BLE001
-                print(f"HA upload failed: {ha_err}", file=sys.stderr)
-                return 1
+            result = ha_upload.post_xml(xml_bytes, source="alectra")
+            print(f"Uploaded {len(xml_bytes)} bytes → {result.get('path')}")
 
-            return 0
-
-        except (PWTimeout, Exception) as err:  # noqa: BLE001
-            traceback.print_exc()
+        except Exception:
             try:
                 await _save_diag(page, "failure")
             except Exception:
                 pass
-            print(f"FAILED: {err}", file=sys.stderr)
-            return 1
+            raise
         finally:
             await ctx.close()
             await browser.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(run()))
+    raise SystemExit(fetch_support.run_main("alectra", run, DIAG_DIR))

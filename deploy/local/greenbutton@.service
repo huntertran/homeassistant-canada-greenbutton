@@ -1,0 +1,26 @@
+# One-shot run of fetch_data/fetch_<instance>.py, e.g. greenbutton@alectra.service.
+# Started by greenbutton-<instance>.timer, or by hand: systemctl start greenbutton@alectra
+[Unit]
+Description=GreenButton fetch (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=greenbutton
+Group=greenbutton
+WorkingDirectory=/opt/greenbutton/repo/fetch_data
+Environment=HOME=/opt/greenbutton
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/greenbutton/fetch.env
+ExecStart=/opt/greenbutton/venv/bin/python fetch_%i.py
+TimeoutStartSec=15min
+# _diag/ screenshots show filled-in account details: keep them owner-only.
+UMask=0077
+
+# Hardening. If the unit fails with status=226/NAMESPACE (container without
+# nesting), comment out the lines below and run: systemctl daemon-reload
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/greenbutton
+PrivateTmp=yes

@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily GreenButton fetch (enbridge)
+
+[Timer]
+OnCalendar=*-*-* 09:45:00 America/Toronto
+RandomizedDelaySec=30min
+AccuracySec=1min
+# Run on next boot if the container was off at the scheduled time.
+Persistent=true
+Unit=greenbutton@enbridge.service
+
+[Install]
+WantedBy=timers.target
