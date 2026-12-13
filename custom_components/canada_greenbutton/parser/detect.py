@@ -12,6 +12,7 @@ from ..const import (
     SOURCE_GENERIC,
     UOM_KWH,
     UOM_M3,
+    UOM_VOLUME_M3,
 )
 from .alectra import AlectraData, AlectraParser
 from .common import by_local_name, child_int, child_text, iter_local
@@ -46,6 +47,20 @@ def detect_source(root: ET.Element) -> str:
             break
     if has_m3:
         return SOURCE_ENBRIDGE
+
+    # A later meter-only export has no bill details. Recognize the same
+    # natural-gas volume delta series as the combined Enbridge export.
+    types = list(iter_local(root, "ReadingType"))
+    if len(types) == 1 and by_local_name(root, "IntervalReading") is not None:
+        reading_type = types[0]
+        if (
+            child_int(reading_type, "commodity") == 7
+            and child_int(reading_type, "kind") == 58
+            and child_int(reading_type, "accumulationBehaviour") == 4
+            and child_int(reading_type, "uom") == UOM_VOLUME_M3
+            and child_int(reading_type, "powerOfTenMultiplier") == -3
+        ):
+            return SOURCE_ENBRIDGE
 
     return SOURCE_GENERIC
 

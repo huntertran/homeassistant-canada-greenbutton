@@ -11,6 +11,7 @@ the integration's upload endpoint (`/api/canada_greenbutton/upload`) over the LA
 | Chromium | `/opt/greenbutton/.cache/ms-playwright` |
 | Secrets | `/etc/greenbutton/fetch.env` (root:greenbutton, 0640) |
 | Units | `/etc/systemd/system/greenbutton@.service`, `greenbutton-{alectra,enbridge}.timer` |
+| Enbridge display | `greenbutton@enbridge.service.d/90-xvfb.conf`: headed Chromium under `xvfb-run` (the portal's Share My Data page never loads headless) |
 | Failure screenshots | `/opt/greenbutton/repo/fetch_data/_diag/` (pruned after 14 days) |
 
 Schedule: Alectra daily at 09:00, Enbridge at 09:45 (America/Toronto), each with up to 30 min of random

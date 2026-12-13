@@ -1,6 +1,7 @@
 """Enbridge Gas (ESPI) parser. Port of green-button-parser.service.ts."""
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
@@ -14,15 +15,18 @@ from ..const import (
     NOTE_USAGE_UNADJUSTED,
     UOM_CAD,
     UOM_M3,
+    UOM_VOLUME_M3,
 )
 from .common import (
-    all_by_local_name,
     by_local_name,
     child_int,
     child_text,
     direct_children,
     iter_local,
 )
+
+_LOGGER = logging.getLogger(__name__)
+_DAY = 86400
 
 
 @dataclass
@@ -51,6 +55,35 @@ class GasBillingPeriod:
     carbon_cad: float
     hst_cad: float
     charges: list[ChargeItem] = field(default_factory=list)
+    # Energy uses the billing total. Keep the unadjusted card/sensor value above.
+    consumption_cubic_meters: float | None = None
+    consumption_uom: int | None = None
+    consumption_multiplier: int | None = None
+    quality_of_reading: int | None = None
+    coverage_end: str | None = None  # Exclusive, unlike Enbridge's last bill day.
+
+
+def _coverage_end(start: int, duration: int, details: dict[str, int | None]) -> str | None:
+    """Reconcile the stated day count and read dates with the XML period."""
+    if duration <= 0 or any(value is None for value in details.values()):
+        return None
+    end = start + duration
+    days = details.get("number of days in bill period")
+    previous = details.get("billing period - previous read date")
+    current = details.get("billing period - current read date")
+    if previous is not None and previous + _DAY != start:
+        return None
+    # With no extra date evidence, use the ordinary ESPI exclusive end.
+    expected = end
+    if days is not None:
+        expected = start + days * _DAY
+    elif current is not None:
+        expected = current + _DAY
+    if expected not in (end, end + _DAY):
+        return None
+    if current is not None and current + _DAY != expected:
+        return None
+    return datetime.fromtimestamp(expected, tz=timezone.utc).isoformat()
 
 
 @dataclass
@@ -127,17 +160,25 @@ class EnbridgeParser:
             bill_cents = child_int(summary, "billLastPeriod") or 0
 
             charges: list[ChargeItem] = []
+            dates: dict[str, int | None] = {}
             usage_m3 = 0.0
             gas_supply = gas_delivery = carbon = hst = 0.0
 
             for detail in direct_children(summary, "costAdditionalDetailLastPeriod"):
                 note = (child_text(detail, "note") or "")
-                note_lc = note.lower()
+                note_lc = note.strip().lower()
                 amount_text = child_text(detail, "amount")
                 measurement = by_local_name(detail, "measurement")
                 uom = child_int(measurement, "uom") if measurement is not None else None
                 m_value = child_int(measurement, "value") if measurement is not None else None
                 m_mult = (child_int(measurement, "powerOfTenMultiplier") if measurement is not None else 0) or 0
+
+                if note_lc in (
+                    "number of days in bill period",
+                    "billing period - previous read date",
+                    "billing period - current read date",
+                ):
+                    dates[note_lc] = m_value
 
                 amount_cad = 0.0
                 if amount_text is not None:
@@ -161,6 +202,22 @@ class EnbridgeParser:
                     usage_m3 = m_value * (10 ** m_mult)
 
             end_ts = start_ts + duration
+            consumption = by_local_name(summary, "currentBillingPeriodOverAllConsumption")
+            unit = multiplier = None
+            volume = None
+            coverage_end = None
+            if consumption is not None:
+                unit = child_int(consumption, "uom")
+                multiplier = child_int(consumption, "powerOfTenMultiplier")
+                raw = child_int(consumption, "value")
+                coverage_end = _coverage_end(start_ts, duration, dates)
+                if (
+                    unit == UOM_VOLUME_M3 and multiplier is not None and -12 <= multiplier <= 12
+                    and raw is not None and raw >= 0 and coverage_end is not None
+                ):
+                    volume = raw * (10.0 ** multiplier)
+                else:
+                    _LOGGER.warning("Ignoring invalid Enbridge consumption or period at %s", start_ts)
             out.append(GasBillingPeriod(
                 start=datetime.fromtimestamp(start_ts, tz=timezone.utc).isoformat(),
                 end=datetime.fromtimestamp(end_ts, tz=timezone.utc).isoformat(),
@@ -171,6 +228,11 @@ class EnbridgeParser:
                 carbon_cad=carbon,
                 hst_cad=hst,
                 charges=charges,
+                consumption_cubic_meters=volume,
+                consumption_uom=unit,
+                consumption_multiplier=multiplier,
+                quality_of_reading=child_int(summary, "qualityOfReading"),
+                coverage_end=coverage_end,
             ))
         out.sort(key=lambda p: p.start)
         return out

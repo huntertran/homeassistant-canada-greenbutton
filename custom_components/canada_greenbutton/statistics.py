@@ -14,7 +14,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.core import HomeAssistant
 from homeassistant.const import UnitOfEnergy, UnitOfVolume
 
-from .const import STAT_PREFIX, TOU_MID, TOU_OFF, TOU_ON
+from .const import STAT_PREFIX, TOU_MID, TOU_OFF, TOU_ON, UOM_VOLUME_M3
 from .parser.alectra import dedupe_hourly
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,16 +25,20 @@ def _stat_id(source: str, account: str, suffix: str) -> str:
     return f"{STAT_PREFIX}:{source}_{safe_acct}_{suffix}"
 
 
-def parse_start(value: str) -> datetime | None:
-    """Parse a stored ISO start time to an hour-aligned aware datetime."""
+def _parse_time(value: str | None) -> datetime | None:
     try:
         dt = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    # Snap to hour boundary (recorder requires hour alignment)
-    return dt.replace(minute=0, second=0, microsecond=0)
+    return dt
+
+
+def parse_start(value: str) -> datetime | None:
+    """Align a stored timestamp to a recorder hour."""
+    dt = _parse_time(value)
+    return dt.replace(minute=0, second=0, microsecond=0) if dt else None
 
 
 async def push_alectra_statistics(
@@ -109,25 +113,91 @@ async def push_alectra_statistics(
         async_add_external_statistics(hass, meta, points)
 
 
+def _gas_volumes(
+    readings: Iterable[dict], billing_periods: Iterable[dict],
+) -> dict[datetime, float | None]:
+    """Prefer actual intervals. Fill only whole periods missing from the meter series."""
+    meters: dict[datetime, tuple[datetime | None, float]] = {}
+    for reading in readings:
+        start = _parse_time(reading.get("start"))
+        end = _parse_time(reading.get("end"))
+        if start is not None:
+            meters[start] = (end, float(reading["cubic_meters"]))
+    volumes: dict[datetime, float | None] = {}
+    last_end = None
+    for start, (end, value) in sorted(meters.items()):
+        # A late full interval may subsume shorter readings already in the
+        # store. Keep their original records, but do not add their volume twice.
+        if last_end is not None and start < last_end:
+            _LOGGER.warning("Overlapping Enbridge meter interval at %s. Excluding it from totals", start)
+            volumes[start] = None
+            continue
+        volumes[start] = value
+        last_end = end
+
+    bills: dict[datetime, tuple[datetime, float, int | None]] = {}
+    for bill in billing_periods:
+        start = _parse_time(bill.get("start"))
+        end = _parse_time(bill.get("coverage_end"))
+        volume = bill.get("consumption_cubic_meters")
+        # Legacy bills only have unadjusted usage, not the billed volume.
+        if (
+            start is not None and end is not None and start < end
+            and bill.get("consumption_uom") == UOM_VOLUME_M3 and volume is not None
+        ):
+            bills[start] = (end, volume, bill.get("quality_of_reading"))
+
+    for start, (end, volume, quality) in sorted(bills.items()):
+        overlaps = sorted(
+            (s, e, value) for s, (e, value) in meters.items()
+            if s < end and (e is None or e > start)
+        )
+        if overlaps:
+            cursor = start
+            total = 0.0
+            for s, e, value in overlaps:
+                if s != cursor or e is None or e > end:
+                    break
+                cursor = e
+                total += value
+            if cursor != end:
+                _LOGGER.warning("Partial Enbridge meter coverage at %s. Suppressing bill total", start)
+            elif abs(total - volume) > 0.001:
+                _LOGGER.warning("Enbridge meter and bill disagree at %s. Using meter readings", start)
+        elif any(s != start and s < end and e > start for s, (e, _, _) in bills.items()):
+            _LOGGER.warning("Conflicting Enbridge bill periods at %s. Suppressing bill total", start)
+        else:
+            _LOGGER.debug("Using Enbridge bill volume at %s (quality %s)", start, quality)
+            volumes[start] = volume
+            continue
+        # A previous import may have published this fallback before a later
+        # overlapping interval arrived. Replace it with a flat cumulative sum
+        # if there is no meter point at this timestamp. Never invent a reading.
+        volumes.setdefault(start, None)
+    return volumes
+
+
 async def push_enbridge_statistics(
     hass: HomeAssistant,
     account: str,
     readings: Iterable[dict],
     display_name: str | None = None,
     since: datetime | None = None,
+    *,
+    billing_periods: Iterable[dict] = (),
 ) -> None:
     """Push gas readings as long-term stats.
 
-    readings: every GasReading dict on record for the account. As with
-    Alectra, the running `sum` counts from the first reading on record and
-    only points at or after `since` are pushed (None pushes everything).
+    Supply all readings and billing periods stored for the account. Calculate
+    coverage and cumulative sums over the full history before filtering by since.
     """
-    by_hour: dict[datetime, float] = {}
-    for r in readings:
-        start_dt = parse_start(r.get("start"))
-        if start_dt is None:
-            continue
-        by_hour[start_dt] = by_hour.get(start_dt, 0.0) + float(r.get("cubic_meters", 0.0))
+    by_hour: dict[datetime, float | None] = {}
+    for start, value in _gas_volumes(readings, billing_periods).items():
+        hour = start.replace(minute=0, second=0, microsecond=0)
+        if value is None:
+            by_hour.setdefault(hour, None)
+        else:
+            by_hour[hour] = (by_hour.get(hour) or 0.0) + value
     if not by_hour:
         return
 
@@ -136,7 +206,7 @@ async def push_enbridge_statistics(
     total = 0.0
     for start_dt in sorted(by_hour):
         cubic = by_hour[start_dt]
-        total += cubic
+        total += cubic or 0.0
         if since_hour is not None and start_dt < since_hour:
             continue
         points.append(StatisticData(start=start_dt, state=cubic, sum=total))

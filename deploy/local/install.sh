@@ -32,8 +32,9 @@ main() {
     step "System packages"
     apt-get update -qq
     # libatomic1: needed by Playwright's bundled Node driver, missing from the Debian 12 template.
+    # xvfb + xauth: Enbridge runs a headed browser on a virtual display (xvfb-run).
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        git python3 python3-venv ca-certificates curl libatomic1
+        git python3 python3-venv ca-certificates curl libatomic1 xvfb xauth
 
     step "Service user $SVC_USER"
     if ! id "$SVC_USER" >/dev/null 2>&1; then
@@ -72,6 +73,9 @@ main() {
     install -m 0644 "$REPO/deploy/local/greenbutton@.service" "$UNIT_DIR/"
     install -m 0644 "$REPO/deploy/local/greenbutton-alectra.timer" "$UNIT_DIR/"
     install -m 0644 "$REPO/deploy/local/greenbutton-enbridge.timer" "$UNIT_DIR/"
+    install -d -m 0755 "$UNIT_DIR/greenbutton@enbridge.service.d"
+    install -m 0644 "$REPO/deploy/local/greenbutton@enbridge.service.d/90-xvfb.conf" \
+        "$UNIT_DIR/greenbutton@enbridge.service.d/"
     systemctl daemon-reload
     if [[ $needs_env -eq 1 ]]; then
         # Don't let a timer fire against an empty env file.

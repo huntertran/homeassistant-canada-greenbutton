@@ -60,6 +60,16 @@ After importing, go to **Settings → Dashboards → Energy**:
 - *Electricity grid* → add `canada_greenbutton:alectra_<account>_energy`
 - *Gas consumption* → add `canada_greenbutton:enbridge_<account>_gas`
 
+Enbridge Energy statistics use meter intervals where available. For a whole billing
+period without meter readings, the integration uses the bill's explicit m³ total,
+including projected totals until corrected. Each value is recorded at the start
+of its period. Overlapping or partial coverage produces a warning and suppresses
+the bill fallback. The gas card and last-bill sensor still show the separate
+“Usage (unadjusted)” field.
+
+To backfill older bill-only imports, reimport the original XML after updating the
+integration. Earlier versions did not store the period totals needed for this calculation.
+
 Separate per-TOU streams are also published:
 `canada_greenbutton:alectra_<account>_on_peak`, `_mid_peak`, `_off_peak`.
 

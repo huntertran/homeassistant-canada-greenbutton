@@ -34,7 +34,7 @@ from .const import (
 from .coordinator import GreenButtonCoordinator
 from .http_view import GreenButtonUploadView
 from .parser import parse_xml
-from .statistics import parse_start, push_alectra_statistics, push_enbridge_statistics
+from .statistics import push_alectra_statistics, push_enbridge_statistics
 from .store import GreenButtonStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,7 +95,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return {"source": resolved, "account": account}
 
     async def _push_stats(source: str, account: str, dataset=None) -> None:
-        """Push statistics from the merged store, starting where `dataset` starts.
+        """Push statistics from the merged store.
 
         Running sums are computed over everything on record for the account, so
         they stay continuous across uploads. With no dataset, push all of it.
@@ -113,15 +113,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 display_name=display_name, since_ts=since_ts,
             )
         elif source == SOURCE_ENBRIDGE:
-            since = None
-            if dataset is not None:
-                starts = [s for s in (parse_start(r.start) for r in dataset.readings) if s]
-                if not starts:
-                    return
-                since = min(starts)
+            # A bill-only correction or a late interval can affect earlier
+            # coverage. Reconcile the small monthly series in full each time.
             await push_enbridge_statistics(
                 hass, account, stored.get("readings") or [],
-                display_name=display_name, since=since,
+                display_name=display_name,
+                billing_periods=stored.get("billing_periods") or [],
             )
 
     async def _rebuild_all_stats() -> None:

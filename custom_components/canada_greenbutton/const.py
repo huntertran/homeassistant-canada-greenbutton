@@ -10,6 +10,8 @@ STORAGE_KEY = DOMAIN
 # ESPI Units of Measurement
 UOM_KWH = 72
 UOM_CAD = 80
+UOM_VOLUME_M3 = 42
+# Enbridge uses 167 on the separate "Usage (unadjusted)" bill detail.
 UOM_M3 = 167
 UOM_THERMS = 169
 UOM_FT3 = 119

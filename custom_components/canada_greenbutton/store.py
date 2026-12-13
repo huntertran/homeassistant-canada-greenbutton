@@ -55,8 +55,9 @@ class GreenButtonStore:
         bucket = self.data.setdefault(source, {})
         key = account_id or "default"
         existing = bucket.get(key)
-        if existing:
-            bucket[key] = _merge(existing, payload, source)
+        if existing or source == SOURCE_ENBRIDGE:
+            # Enbridge can repeat a period even within the first export.
+            bucket[key] = _merge(existing or {}, payload, source)
         else:
             bucket[key] = payload
 
@@ -71,7 +72,7 @@ class GreenButtonStore:
 
 def _merge(old: dict, new: dict, source: str) -> dict:
     """Merge new dataset into old. New billing/readings replace by key; metadata wins from new."""
-    merged = dict(old)
+    merged = dict(old or new)
     # Scalar metadata: prefer new if non-empty
     for k in ("account_id", "customer_name", "address", "uom", "unit"):
         v = new.get(k)
@@ -102,12 +103,30 @@ def _merge(old: dict, new: dict, source: str) -> dict:
         )
     elif source == "enbridge":
         merged["readings"] = _merge_list(old.get("readings"), new.get("readings"), key="start")
-        merged["billing_periods"] = _merge_list(old.get("billing_periods"), new.get("billing_periods"), key="start")
+        merged["billing_periods"] = _merge_gas_bills(old.get("billing_periods"), new.get("billing_periods"))
     else:
         merged["readings"] = _merge_list(old.get("readings"), new.get("readings"), key="start")
         merged["summaries"] = _merge_list(old.get("summaries"), new.get("summaries"), key="start")
 
     return merged
+
+
+def _merge_gas_bills(old, new) -> list[dict]:
+    """Keep a corrected total when a projected or incomplete export is replayed."""
+    periods = {}
+    for bill in [*(old or []), *(new or [])]:
+        start = bill.get("start")
+        if not start:
+            continue
+        previous = periods.get(start)
+        if previous and previous.get("consumption_cubic_meters") is not None:
+            if bill.get("consumption_cubic_meters") is None:
+                _LOGGER.warning("Keeping previous Enbridge bill at %s. Missing valid total", start)
+                continue
+            if previous.get("quality_of_reading") == 19 and bill.get("quality_of_reading") == 12:
+                continue
+        periods[start] = bill
+    return [periods[key] for key in sorted(periods)]
 
 
 def _merge_list(old, new, key: str) -> list:

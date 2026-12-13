@@ -23,6 +23,7 @@ Output shape:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
@@ -54,6 +55,78 @@ def _child_int(el: ET.Element, name: str) -> int | None:
 
 def _iso_utc(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class InvalidExport(ValueError):
+    """Safe to display. Never include XML content or account identifiers."""
+
+
+@dataclass(frozen=True)
+class ExportSummary:
+    bills: int
+    latest_end: datetime
+    intervals: int
+
+
+def _period_end(period: ET.Element | None) -> datetime:
+    start = _child_int(period, "start") if period is not None else None
+    duration = _child_int(period, "duration") if period is not None else None
+    if start is None or duration is None or duration <= 0:
+        raise InvalidExport("Missing or invalid period.")
+    try:
+        datetime.fromtimestamp(start, tz=timezone.utc)
+        return datetime.fromtimestamp(start + duration, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        raise InvalidExport("Invalid period dates.") from None
+
+
+def validate_export(xml_bytes: bytes) -> ExportSummary:
+    """Check the fields HA needs before saving or forwarding a portal response."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except (ET.ParseError, LookupError, ValueError):
+        raise InvalidExport("Empty or malformed XML download.") from None
+    if _local_name(root.tag) != "feed":
+        raise InvalidExport("Expected a Green Button feed.")
+
+    # Mirror HA's detect_source (hourly TOU takes precedence over m³) and
+    # MIN_GAS_DURATION_S. The fetch container does not run Home Assistant.
+    intervals = 0
+    for reading in _iter_by_local(root, "IntervalReading"):
+        period = next(_iter_by_local(reading, "timePeriod"), None)
+        if period is None:
+            continue
+        duration = _child_int(period, "duration") or 0
+        if duration == 3600 and _child_text(reading, "tou") is not None:
+            raise InvalidExport("Found hourly electricity data in the gas export.")
+        if duration >= 7 * 86400:
+            _period_end(period)
+            if _child_int(reading, "value") is None:
+                raise InvalidExport("Incomplete gas interval.")
+            intervals += 1
+
+    ends = []
+    for summary in _iter_by_local(root, "UsageSummary"):
+        period = next(_iter_by_local(summary, "billingPeriod"), None)
+        ends.append(_period_end(period))
+        if _child_int(summary, "billLastPeriod") is None:
+            raise InvalidExport("Missing or invalid bill amount.")
+        # Require the same direct detail that HA reads. Missing usage otherwise
+        # becomes 0 in HA and can overwrite a previously valid bill.
+        for detail in summary:
+            if _local_name(detail.tag) != "costAdditionalDetailLastPeriod":
+                continue
+            if "usage (unadjusted)" not in (_child_text(detail, "note") or "").lower():
+                continue
+            measurement = next(_iter_by_local(detail, "measurement"), None)
+            if (measurement is not None and _child_int(measurement, "uom") == 167
+                    and _child_int(measurement, "value") is not None):
+                break
+        else:
+            raise InvalidExport("Missing or invalid unadjusted gas usage (m³).")
+    if not ends:
+        raise InvalidExport("No bills found. Check the requested range and Billing selection.")
+    return ExportSummary(len(ends), max(ends), intervals)
 
 
 def _extract_billing(root: ET.Element) -> list[dict]:
